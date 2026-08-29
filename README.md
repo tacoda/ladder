@@ -167,6 +167,48 @@ still says it is enforced.
 To write a check in another language, register it as a function on the bus and
 name its function id where the script path would go.
 
+## The repository's own permissions
+
+A repository that uses Claude Code already wrote down what it does not want an
+agent doing, in `.claude/settings.json`. ladder honours it without the repository
+having to say it twice, **at two rungs, because the entries are two different
+kinds of thing**:
+
+```json
+{"permissions": {"deny": ["Bash", "Bash(php *)"]}}
+```
+
+`Bash` names a whole tool, so it is *withheld*: rung 1, the capability is not
+there. `Bash(php *)` names an **argument**, and dropping the shell because one
+command pattern is denied would be a different and much larger rule, so it is
+carried at rung 2 and the matching call is refused.
+
+`ask` subtracts like `deny`. There is no human inside an unattended turn, and a
+factory reading "ask" as "yes" has answered a question nobody put.
+
+**It does not parse the shell.** `make test && php artisan migrate` does not
+match `php *` and is not refused, for the same reason rung 3 does not guess what
+`sed -i` will write. That is exactly why a constraint that matters names rung 4
+as well.
+
+`allow` is not read: treating it as a grant would let a repository widen its own
+permissions by writing a file.
+
+## Where it has to run
+
+**ladder needs to see the repository it is judging.** `iii worker add ../ladder`
+runs it in a microVM with only its own source mounted, so the target repository
+does not exist inside that sandbox: it reads a `.claude/settings.json` from a
+path that is not there and reports a repository with no permissions, which looks
+exactly like permissions that are not enforced.
+
+Until ladder is published with a mount for the target repo, run it as a host
+process:
+
+```bash
+III_URL=ws://localhost:49134 LADDER_HOME=. python src/main.py
+```
+
 ## Configuration
 
 Conventions, all overridable. A single-project deployment configures nothing.

@@ -24,8 +24,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import permissions as perms_lib
 from parse import parse
 from primitive import KIND_SIDE, LAYERS, Primitive, validate
+
+# Where a repository already wrote down what it does not want an agent doing.
+SETTINGS_FILES = (".claude/settings.json", ".claude/settings.local.json")
 
 # Convention, and every path is optional. A repository with no `.claude/rules`
 # still gets the team and org primitives, which is what makes them standards
@@ -54,6 +58,10 @@ class Loaded:
     problems: list[str] = field(default_factory=list)
     adapted: dict[str, Primitive] = field(default_factory=dict)
     refused_adaptations: dict[str, Primitive] = field(default_factory=dict)
+    # The repository's own `permissions`, kept whole as well as synthesised into
+    # primitives, because rung 2 needs the argument patterns rather than the
+    # description of them.
+    permissions: perms_lib.Permissions = field(default_factory=perms_lib.Permissions)
 
     @property
     def constraints(self) -> list[Primitive]:
@@ -189,9 +197,31 @@ def load(repo: str = ".", ladder_home: str = ".",
                 result.adapted[p.id] = existing
                 winning[p.id] = p
 
+    # A repository's own settings are the project layer speaking in another
+    # vocabulary, so they are read last and land beside its rule files.
+    result.permissions = read_permissions(Path(repo))
+    for made in perms_lib.as_primitives(result.permissions):
+        winning.setdefault(made.id, made)
+    for entry in result.permissions.unresolved:
+        result.problems.append(
+            f"{result.permissions.source}: `{entry}` names no tool this engine has, "
+            "so it takes nothing away")
+
     result.primitives = sorted(winning.values(), key=lambda p: (p.side, p.kind, p.id))
     result.problems.extend(check_specialisations(result.primitives))
     return result
+
+
+def read_permissions(repo: Path) -> perms_lib.Permissions:
+    """The first settings file this repository has, if it has one."""
+    for name in SETTINGS_FILES:
+        path = repo / name
+        if path.is_file():
+            try:
+                return perms_lib.parse(path.read_text(), source=str(path))
+            except OSError:
+                continue
+    return perms_lib.Permissions()
 
 
 def check_specialisations(primitives: list[Primitive]) -> list[str]:

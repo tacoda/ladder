@@ -24,6 +24,7 @@ from iii import InitOptions, register_worker
 import gate
 import lifecycle
 import load as loader
+import permissions as perms_lib
 import predicate as pred
 from parse import unparse
 from primitive import RUNGS, SEES, Primitive, rung_number, validate
@@ -145,12 +146,38 @@ def write_of(call: dict) -> gate.Write:
                       arguments=arguments)
 
 
+def rung_two(loaded: loader.Loaded, write: gate.Write) -> gate.Decision | None:
+    """The repository's own `permissions`, as a decision.
+
+    One function so the hook and `ladder::evaluate` cannot answer differently
+    about the same call. They did, briefly: the hook enforced this and evaluate
+    did not, so a test asking the ladder whether a call was allowed got `yes`
+    about a call the ladder would have refused. Two implementations of one rule
+    disagree, and the agent finds the seam first.
+    """
+    entry = perms_lib.refuses(loaded.permissions, write.function_id, write.arguments)
+    if not entry:
+        return None
+    return gate.Decision(
+        action=gate.DENY,
+        reason=(f"This repository's `permissions` in {loaded.permissions.source} say "
+                f"deny for `{entry}`, and this call matches it. Use whatever the "
+                "repository offers instead, usually a make target, or say in your "
+                "summary why the work cannot be done without it."),
+        rule_id="repo-permissions",
+        rung=2)
+
+
 def handle_gate(payload: dict) -> dict:
-    """`harness::hook::pre-trigger`. Rung 3, in front of every call.
+    """`harness::hook::pre-trigger`. Rungs 2 and 3, in front of every call.
 
     This mount is what makes reaching for stock tools safe: it sits in front of
     calls to workers nobody here wrote, so a turn that writes through a shell
     heredoc meets the same constraint as one that uses an editing tool.
+
+    Rung 2 is asked first. A repository's own `permissions` are what it already
+    wrote down, so honouring them before our rules means a project is never
+    refused by a team rule for something it had already forbidden itself.
     """
     data = payload.get("payload") or payload
     call = data.get("call") or {}
@@ -159,12 +186,26 @@ def handle_gate(payload: dict) -> dict:
                or (metadata.get("fs_scope") or {}).get("root") or "")
 
     write = write_of(call)
-    if not write.path and not write.content:
-        # Nothing to judge. A read is not a write, and refusing one on the basis
-        # of a rule about writes is how a ladder becomes a thing people disable.
+    if not write.function_id:
         return {"decision": gate.CONTINUE}
 
     loaded = ladder(repo)
+
+    # Rung 2, over the CALL. Checked before the "is this a write" question
+    # below, because `Bash(rm -rf *)` has neither a path nor content and
+    # skipping it here is how the entry that matters most goes unenforced.
+    refusal = rung_two(loaded, write)
+    if refusal:
+        CATCHES[("repo-permissions", 2)] = CATCHES.get(("repo-permissions", 2), 0) + 1
+        return refusal.as_hook_response()
+
+    # Rung 3, over the write. A read is not a write, and refusing one on the
+    # basis of a rule about writes is how a ladder becomes a thing people
+    # disable.
+    if not write.path and not write.content:
+        USES[write.function_id] = USES.get(write.function_id, 0) + 1
+        return {"decision": gate.CONTINUE}
+
     decision = gate.decide(loaded.governing(write.path, write.function_id),
                            write, rung=3, run=runner(repo or config()["repo"]))
     if decision.rule_id:
@@ -223,7 +264,15 @@ def fn_list(payload: dict) -> dict:
         # This does not make feedforward reliable. It makes the gap visible and
         # counted, which is what the ladder is for.
         "measured_share": round(loaded.measured_share, 3),
+        # The join between the two ladders: what rung 1 takes away, ready for a
+        # caller to subtract from a phase's grant.
         "withheld": sorted(loaded.withheld()),
+        "permissions": {
+            "source": loaded.permissions.source,
+            "withheld": loaded.permissions.withheld,
+            "refused": loaded.permissions.refused,
+            "unresolved": loaded.permissions.unresolved,
+        },
         "problems": loaded.problems,
         "adapted": {k: v.source for k, v in loaded.adapted.items()},
         "refused_adaptations": sorted(loaded.refused_adaptations),
@@ -267,7 +316,9 @@ def fn_evaluate(payload: dict) -> dict:
     run = runner(repo or config()["repo"])
     governing = loaded.governing(write.path, write.function_id)
 
-    decision = gate.decide(governing, write, rung=rung, run=run)
+    decision = rung_two(loaded, write) if rung == 2 else None
+    if decision is None:
+        decision = gate.decide(governing, write, rung=rung, run=run)
     warned = gate.warnings(governing, write, rung=rung, run=run)
     return {
         "action": decision.action,
