@@ -113,6 +113,21 @@ it is about, diluting the attention available to the ones that matter.
 | `ladder::move` | promote, demote, carry, drop, remove |
 | `ladder::add` | scaffold a new primitive on the rung its level implies |
 
+## It announces what it refused
+
+`ladder::refused` is a trigger type this worker emits whenever a constraint
+refuses or holds a call. It carries the primitive, the rung that caught it, the
+reason given to the model, and what the call was about.
+
+```bash
+iii trigger engine::register_trigger --json '{"type":"ladder::refused","function_id":"myaudit::record"}'
+```
+
+**The deciding is this worker's job; the remembering is not.** A log that lives
+inside the thing it audits is not independent of it, so ladder counts catches in
+memory for `ladder::list` and announces every refusal for somebody else to keep.
+Bind an audit worker, a Slack notifier, or both.
+
 `ladder::gate` binds itself on `harness::hook::pre-trigger` at startup, the same
 way `approval-gate` does. It sits in front of **every** call, including calls to
 workers nobody here wrote, which is what makes reaching for stock tools safe: a

@@ -20,6 +20,7 @@ import threading
 from pathlib import Path
 
 from iii import InitOptions, register_worker
+from iii.triggers import TriggerHandler
 
 import gate
 import lifecycle
@@ -46,6 +47,74 @@ USES: dict[str, int] = {}
 ESCAPES: dict[str, int] = {}
 
 WORKER = None
+
+# Siblings bound to `ladder::refused`. A gate that decides and tells nobody is
+# half a mechanism: the deciding is this worker's job and the REMEMBERING is
+# somebody else's, because an audit log that lives inside the thing it audits is
+# not independent of it. So a refusal is announced and whoever cares records it.
+SUBSCRIBERS: list[str] = []
+
+REFUSED_TYPE = {
+    "id": "ladder::refused",
+    "description": (
+        "A constraint refused or held a call. Carries the primitive, the rung "
+        "that caught it, the reason given to the model, and what the call was "
+        "about. Bind an audit or notification worker here."),
+}
+
+
+def announce(decision: gate.Decision, write: gate.Write, repo: str) -> None:
+    """Tell whoever is listening that a constraint fired.
+
+    Fire-and-forget, and never on the critical path: a subscriber that is down
+    must not turn a refusal into a failed turn. The refusal already happened;
+    this is only the telling.
+    """
+    if WORKER is None or not SUBSCRIBERS or decision.allowed:
+        return
+    payload = {
+        "primitive": decision.rule_id,
+        "rung": decision.rung,
+        "action": decision.action,
+        "reason": decision.reason,
+        "repo": repo,
+        "function_id": write.function_id,
+        "path": write.path,
+        "findings": [{"path": f.path, "line": f.line, "why": f.why}
+                     for f in decision.findings],
+    }
+    for function_id in list(SUBSCRIBERS):
+        try:
+            WORKER.trigger({"function_id": function_id, "timeout_ms": 5000,
+                            "payload": payload})
+        except Exception as exc:  # noqa: BLE001
+            print(f"ladder::refused -> {function_id} failed: "
+                  f"{type(exc).__name__}: {exc}")
+
+
+class RefusedSubscribers(TriggerHandler):
+    """Who is listening for refusals.
+
+    The SDK hands a trigger type's owner a handler object rather than a
+    function, and AWAITS it when a sibling binds or unbinds, so both methods are
+    async. A synchronous one registers without complaint and fails at the first
+    subscription with "object NoneType can't be used in 'await' expression",
+    which is a binding that looks wired and is not. Tracking the
+    function ids here is what lets `announce` dispatch: iii routes a *call* to a
+    function, and a trigger type's owner is the thing that decides which
+    functions a fired event reaches.
+    """
+
+    async def register_trigger(self, config) -> None:
+        function_id = str(getattr(config, "function_id", "") or "")
+        if function_id and function_id not in SUBSCRIBERS:
+            SUBSCRIBERS.append(function_id)
+            print(f"  ladder::refused -> {function_id}")
+
+    async def unregister_trigger(self, config) -> None:
+        function_id = str(getattr(config, "function_id", "") or "")
+        if function_id in SUBSCRIBERS:
+            SUBSCRIBERS.remove(function_id)
 
 
 def config() -> dict:
@@ -106,8 +175,11 @@ def runner(repo: str):
                     f"{type(exc).__name__}: {exc}. Treated as a finding, because a "
                     "gate that fails open on its own bug stops working invisibly"))]
 
+        # As written first, then relative to the repository. A shipped rule's
+        # script sits beside the rule wherever that shipped from, and only a
+        # project rule's script is relative to the checkout being judged.
         path = Path(p.script)
-        if not path.is_absolute():
+        if not path.exists() and not path.is_absolute():
             path = Path(repo) / path
         return pred.run_file(path, write.path, write.content, {"primitive": p.id})
 
@@ -197,6 +269,7 @@ def handle_gate(payload: dict) -> dict:
     refusal = rung_two(loaded, write)
     if refusal:
         CATCHES[("repo-permissions", 2)] = CATCHES.get(("repo-permissions", 2), 0) + 1
+        announce(refusal, write, repo)
         return refusal.as_hook_response()
 
     # Rung 3, over the write. A read is not a write, and refusing one on the
@@ -211,6 +284,7 @@ def handle_gate(payload: dict) -> dict:
     if decision.rule_id:
         CATCHES[(decision.rule_id, decision.rung)] = \
             CATCHES.get((decision.rule_id, decision.rung), 0) + 1
+        announce(decision, write, repo)
     else:
         # A use is recorded AFTER the ladder: a capability the turn was refused
         # is not one the turn used.
@@ -430,6 +504,8 @@ def main() -> None:
     ):
         WORKER.register_function(function_id, handler, description=description)
 
+    WORKER.register_trigger_type(REFUSED_TYPE, RefusedSubscribers())
+
     WORKER.register_trigger({
         "type": PRE_TRIGGER,
         "function_id": "ladder::gate",
@@ -444,6 +520,7 @@ def main() -> None:
     print(f"  capabilities : {len(loaded.capabilities)}")
     print(f"  measured     : {loaded.measured_share:.0%} runs, the rest is hoped for")
     print(f"  bound        : {PRE_TRIGGER} -> ladder::gate")
+    print("  emits        : ladder::refused")
     for problem in loaded.problems:
         print(f"  PROBLEM: {problem}")
     threading.Event().wait()

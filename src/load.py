@@ -117,7 +117,17 @@ class Loaded:
 
 
 def resolve(patterns: list[str], repo: str, ladder_home: str) -> list[Path]:
-    return [Path(p.replace("{repo}", repo).replace("{ladder}", ladder_home)).expanduser()
+    """Expand `{repo}` and `{ladder}`, and make the result ABSOLUTE.
+
+    Absolute is load-bearing. A shipped rule's script is found relative to the
+    directory the rule was read from, and if that directory is relative the
+    script path is too: the runner then resolves it against the TARGET
+    repository and a team rule looks for its own predicate inside somebody
+    else's checkout. It fails closed, so the write is still refused, but for the
+    wrong reason and with a FileNotFoundError in the message the model reads.
+    """
+    return [Path(p.replace("{repo}", repo).replace("{ladder}", ladder_home))
+            .expanduser().resolve()
             for p in patterns]
 
 
