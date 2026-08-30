@@ -113,6 +113,20 @@ it is about, diluting the attention available to the ones that matter.
 | `ladder::move` | promote, demote, carry, drop, remove |
 | `ladder::add` | scaffold a new primitive on the rung its level implies |
 
+Only the hook needs an engine. Every other row decides with a loader and a pure
+function, so the same handlers answer from a command line:
+
+```bash
+make check                                      # what loads here, and what is wrong
+make move ID=no-secrets MOVE=promote TO=turn    # dry-run unless APPLY=1
+```
+
+Requiring a running engine to try the lifecycle would put the cost in the wrong
+place, since the lifecycle is the half of this model worth trying before adopting
+it. The bus and the command line reach the same functions, so what worked in one
+works in the other. **`move` inverts one default:** it applies on the bus, where a
+caller has already decided, and dry-runs here, where somebody is finding out.
+
 ## It announces what it refused
 
 `ladder::refused` is a trigger type this worker emits whenever a constraint
@@ -217,8 +231,16 @@ does not exist inside that sandbox: it reads a `.claude/settings.json` from a
 path that is not there and reports a repository with no permissions, which looks
 exactly like permissions that are not enforced.
 
-Until ladder is published with a mount for the target repo, run it as a host
-process:
+It now says so instead. A repository it cannot open is a problem on every answer,
+because an empty project layer and an unreadable one produce the same ladder and
+mean opposite things. A caller that *can* see the repository may also pass the
+settings file's text as `permissions`, which covers rung 2 without a mount:
+
+```bash
+iii trigger ladder::evaluate --json '{"repo":"../app","permissions":"{\"permissions\":{\"deny\":[\"Bash(php *)\"]}}"}'
+```
+
+Project *rule files* still need the checkout, so run it as a host process:
 
 ```bash
 III_URL=ws://localhost:49134 LADDER_HOME=. python src/main.py
@@ -261,7 +283,7 @@ goes through whatever that repository does with changes.
 
 ## Status
 
-Early. The model and the lifecycle are covered by 54 tests that need no engine.
+Early. The model and the lifecycle are covered by 78 tests that need no engine.
 The hook is bound and answered against harness 1.8.7; the live contract tests are
 not written yet.
 

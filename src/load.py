@@ -169,7 +169,8 @@ def read_root(root: Path, layer: str) -> tuple[list[Primitive], list[str]]:
 
 
 def load(repo: str = ".", ladder_home: str = ".",
-         roots: dict[str, list[str]] | None = None) -> Loaded:
+         roots: dict[str, list[str]] | None = None,
+         permissions: str | None = None) -> Loaded:
     """Every primitive that applies to this repository, with conflicts resolved.
 
     **Adaptation** is taking a higher primitive's id and replacing it: "we
@@ -181,10 +182,16 @@ def load(repo: str = ".", ladder_home: str = ".",
     higher one is met here, and both stay in force. A specialisation inherits the
     standard's rung as a floor and may go higher, never lower, because that is a
     repository quietly weakening a standard by implementing it badly.
+
+    **`permissions` is the settings file's text**, for a caller that can see the
+    repository when this loader cannot. Supplying it overrides the read below;
+    omitting it keeps the convention.
     """
     roots = roots or DEFAULT_ROOTS
     result = Loaded()
     winning: dict[str, Primitive] = {}
+
+    result.problems.extend(check_repository(repo))
 
     for layer in ORDER:
         for root in resolve(roots.get(layer) or [], repo, ladder_home):
@@ -209,7 +216,7 @@ def load(repo: str = ".", ladder_home: str = ".",
 
     # A repository's own settings are the project layer speaking in another
     # vocabulary, so they are read last and land beside its rule files.
-    result.permissions = read_permissions(Path(repo))
+    result.permissions = permissions_of(repo, permissions)
     for made in perms_lib.as_primitives(result.permissions):
         winning.setdefault(made.id, made)
     for entry in result.permissions.unresolved:
@@ -220,6 +227,35 @@ def load(repo: str = ".", ladder_home: str = ".",
     result.primitives = sorted(winning.values(), key=lambda p: (p.side, p.kind, p.id))
     result.problems.extend(check_specialisations(result.primitives))
     return result
+
+
+def check_repository(repo: str) -> list[str]:
+    """Whether the checkout being judged is actually there.
+
+    An empty project layer and an unreadable one produce the same ladder and mean
+    opposite things, and only one of them is safe to act on. A managed worker runs
+    in a microVM with its own source mounted and nothing else, so the target
+    repository is simply absent there and every project primitive and every
+    permission entry silently stops existing.
+    """
+    if not repo or Path(repo).expanduser().is_dir():
+        return []
+    return [f"cannot see the repository at {repo}. Its project primitives and its "
+            "own `permissions` are not on this ladder, so what is reported here is "
+            "what SHIPPED, not what applies. Run where the repository is, or pass "
+            "its permissions in"]
+
+
+def permissions_of(repo: str, supplied: str | None) -> perms_lib.Permissions:
+    """The repository's own `permissions`, read here or handed over.
+
+    `None` means nobody looked; a string means somebody did and this is what they
+    found, which is why an empty string is not the same answer as no argument.
+    """
+    if supplied is None:
+        return read_permissions(Path(repo))
+    return perms_lib.parse(supplied,
+                           source=f"{repo}/.claude/settings.json (supplied)")
 
 
 def read_permissions(repo: Path) -> perms_lib.Permissions:

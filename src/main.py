@@ -15,7 +15,9 @@ is the wiring.
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -127,12 +129,23 @@ def config() -> dict:
     }
 
 
-def ladder(repo: str = "") -> loader.Loaded:
+def ladder(repo: str = "", permissions: str | None = None) -> loader.Loaded:
     """Load fresh on every call, so editing a file changes the next call rather
     than the next restart. A ladder you have to restart to change is a ladder
-    people work around."""
+    people work around.
+
+    `permissions` is the target repository's `.claude/settings.json`, as text,
+    for a caller that can see it when this worker cannot.
+    """
     settings = config()
-    return loader.load(repo or settings["repo"], settings["home"], settings["roots"])
+    return loader.load(repo or settings["repo"], settings["home"], settings["roots"],
+                       permissions=permissions)
+
+
+def asked(data: dict) -> tuple[str, str | None]:
+    """The repository a call is about, and the permissions it brought with it."""
+    supplied = data.get("permissions")
+    return str(data.get("repo") or ""), None if supplied is None else str(supplied)
 
 
 def runner(repo: str):
@@ -328,7 +341,7 @@ def described(p: Primitive) -> dict:
 def fn_list(payload: dict) -> dict:
     """Everything on the ladder, both sides, with what each rung has caught."""
     data = payload.get("payload") or payload
-    loaded = ladder(str(data.get("repo") or ""))
+    loaded = ladder(*asked(data))
     side = str(data.get("side") or "")
     chosen = [p for p in loaded.primitives if not side or p.side == side]
     return {
@@ -360,7 +373,7 @@ def fn_explain(payload: dict) -> dict:
     enough" but "can the mechanism carrying it see the thing it is about".
     """
     data = payload.get("payload") or payload
-    loaded = ladder(str(data.get("repo") or ""))
+    loaded = ladder(*asked(data))
     p = loaded.by_id(str(data.get("id") or ""))
     if p is None:
         return {"error": f"nothing called {data.get('id')!r}",
@@ -386,7 +399,7 @@ def fn_evaluate(payload: dict) -> dict:
         publishing=str(data.get("publishing") or ""),
     )
     rung = rung_number(data.get("rung", 3))
-    loaded = ladder(repo)
+    loaded = ladder(*asked(data))
     run = runner(repo or config()["repo"])
     governing = loaded.governing(write.path, write.function_id)
 
@@ -442,7 +455,7 @@ def fn_move(payload: dict) -> dict:
     goes through whatever that repository does with changes.
     """
     data = payload.get("payload") or payload
-    loaded = ladder(str(data.get("repo") or ""))
+    loaded = ladder(*asked(data))
     p = loaded.by_id(str(data.get("id") or ""))
     if p is None:
         return {"error": f"nothing called {data.get('id')!r}",
@@ -481,6 +494,70 @@ def fn_add(payload: dict) -> dict:
     return {"primitive": plan.primitive, "side": plan.side, "rungs": list(plan.now),
             "steps": [{"action": s.action, "path": s.path, "why": s.why} for s in plan.steps],
             "notes": plan.notes, "problems": plan.problems, "ok": plan.ok}
+
+
+# --------------------------------------------------------------- offline
+
+# Everything here except the hook decides with a loader and a pure function, so
+# an engine is a way to REACH them rather than a thing they need. The lifecycle
+# is the half of this model worth trying before adopting it, and requiring a
+# running engine to try it puts the cost in the wrong place.
+#
+# Dispatched to the same handlers the bus calls. A second local implementation
+# would answer differently the first time one of them changed, which is the
+# failure `rung_two` already exists to prevent.
+OFFLINE = {
+    "list": fn_list,
+    "explain": fn_explain,
+    "evaluate": fn_evaluate,
+    "move": fn_move,
+    "add": fn_add,
+}
+
+
+def summarise(repo: str = "") -> int:
+    """`make check`: what this deployment would load, in one screen.
+
+    Exits non-zero on a problem, so it works as a pre-commit step rather than
+    only as something to read.
+    """
+    answer = fn_list({"repo": repo})
+    print(f"{answer['constraints']} constraints, {answer['capabilities']} capabilities, "
+          f"{answer['measured_share']:.0%} measured — the rest is hoped for")
+    for p in answer["primitives"]:
+        rungs = ",".join(str(r["number"]) for r in p["rungs"]) or "-"
+        print(f"  {p['side'][:4]:4}  rung {rungs:5}  {p['layer']:8}  {p['id']}")
+    for problem in answer["problems"]:
+        print(f"  PROBLEM: {problem}")
+    return 1 if answer["problems"] else 0
+
+
+def cli(argv: list[str]) -> int:
+    """`key=value` tokens, because that is how `iii trigger` takes a payload.
+
+    What you type here is what you would send over the bus, so a command that
+    worked locally is a command that works against a running engine.
+    """
+    command = argv[0] if argv else "check"
+    if command == "check":
+        return summarise(argv[1] if len(argv) > 1 else "")
+
+    handler = OFFLINE.get(command)
+    if handler is None:
+        print(f"no offline command {command!r}. Try: check, "
+              f"{', '.join(sorted(OFFLINE))}")
+        return 2
+
+    data = dict(token.split("=", 1) for token in argv[1:] if "=" in token)
+    # A move applies unless told otherwise on the bus, and the opposite here: a
+    # command line is where somebody is trying the lifecycle out, and finding out
+    # what a promotion does by having it happen is the wrong way round.
+    if command == "move" and data.pop("apply", "") not in ("1", "true", "yes"):
+        data["dry_run"] = True
+
+    answer = handler(data)
+    print(json.dumps(answer, indent=2, default=str))
+    return 1 if answer.get("error") or answer.get("problems") else 0
 
 
 def main() -> None:
@@ -527,4 +604,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # No argument is the worker. Anything else is a question asked offline, so
+    # `make run` and `make check` are the same file and cannot disagree.
+    if sys.argv[1:]:
+        raise SystemExit(cli(sys.argv[1:]))
     main()

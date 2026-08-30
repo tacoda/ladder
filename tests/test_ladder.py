@@ -362,6 +362,42 @@ class LoadingFromDirectories(unittest.TestCase):
         self.assertEqual(self.load().withheld(), {"Write", "Edit"})
 
 
+class WhenTheRepositoryCannotBeSeen(unittest.TestCase):
+    """The failure this loader used to report as good news.
+
+    A microVM with only this worker's source mounted has no target repository in
+    it, so every project primitive and every `permissions` entry silently stops
+    existing and the ladder reports a repository that constrains nothing. That is
+    indistinguishable from a repository whose rules are all satisfied, and it is
+    the exact shape the whole model exists to refuse.
+    """
+
+    def test_an_absent_repository_is_a_problem_rather_than_an_empty_ladder(self):
+        loaded = loader.load(repo="/no/such/checkout", ladder_home=".", roots={})
+        self.assertTrue(any("cannot see the repository" in p for p in loaded.problems))
+
+    def test_a_repository_that_is_there_says_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            loaded = loader.load(repo=tmp, ladder_home=".", roots={})
+            self.assertFalse(any("cannot see" in p for p in loaded.problems))
+
+    def test_supplied_permissions_are_read_instead_of_the_filesystem(self):
+        """So a caller that CAN see the repository can hand them over."""
+        loaded = loader.load(
+            repo="/no/such/checkout", ladder_home=".", roots={},
+            permissions='{"permissions": {"deny": ["Bash(php *)"]}}')
+        self.assertEqual(loaded.permissions.refused, ["Bash(php *)"])
+        self.assertIsNotNone(loaded.by_id("repo-permissions-Bash(php *)"))
+
+    def test_supplying_nothing_is_not_the_same_as_supplying_empty(self):
+        """`{}` means "I looked, there are none". `None` means "I did not look"."""
+        looked = loader.load(repo="/no/such/checkout", ladder_home=".", roots={},
+                             permissions="{}")
+        self.assertIn("supplied", looked.permissions.source)
+        did_not = loader.load(repo="/no/such/checkout", ladder_home=".", roots={})
+        self.assertEqual(did_not.permissions.source, "")
+
+
 class WhenAPredicateIsBroken(unittest.TestCase):
     """Whether the gates work cannot be asked of the gates."""
 
